@@ -10,9 +10,11 @@ package com.payguard.fraud;
 import com.payguard.model.Transaction;
 import com.payguard.model.TransactionStatus;
 import java.math.BigDecimal;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -23,14 +25,45 @@ public class FraudDetector {
     public static final int WINDOW_SECONDS = 60;
     public static final int MAX_FAILED_ATTEMPTS = 3;
 
+    public static Predicate<Transaction> highAmountRule() {
+        return transaction -> transaction.getAmount().compareTo(HIGH_AMOUNT_THRESHOLD) > 0;
+    }
+
+    public static Predicate<Transaction> rapidRule(List<Transaction> history) {
+        Map<Long, List<LocalDateTime>> timesBySender = history.stream()
+                .collect(Collectors.groupingBy(Transaction::getSenderAccountId,
+                        Collectors.mapping(Transaction::getTimestamp, Collectors.toList())));
+
+        return candidate -> {
+            LocalDateTime end = candidate.getTimestamp();
+            LocalDateTime start = end.minusSeconds(WINDOW_SECONDS);
+            return timesBySender.getOrDefault(candidate.getSenderAccountId(), List.of()).stream()
+                    .filter(time -> !time.isBefore(start) && !time.isAfter(end))
+                    .limit(MAX_TXNS_IN_WINDOW + 1L)
+                    .count() > MAX_TXNS_IN_WINDOW;
+        };
+    }
+
+    public static Predicate<Transaction> repeatedFailureRule(List<Transaction> history) {
+        Set<Long> sendersWithRepeatedFailures = history.stream()
+                .filter(transaction -> transaction.getStatus() == TransactionStatus.FAILED)
+                .collect(Collectors.groupingBy(Transaction::getSenderAccountId, Collectors.counting()))
+                .entrySet().stream()
+                .filter(senderCount -> senderCount.getValue() >= MAX_FAILED_ATTEMPTS)
+                .map(Map.Entry::getKey)
+                .collect(Collectors.toSet());
+
+        return candidate -> candidate.getStatus() == TransactionStatus.FAILED
+                && sendersWithRepeatedFailures.contains(candidate.getSenderAccountId());
+    }
+
     /**
      * Returns transactions that exceed the amount limit.
      * This filter keeps the high-amount rule separate so it is easy to explain and display.
      */
     public List<Transaction> findHighAmountTransactions(List<Transaction> transactions) {
-        // Keep only transactions whose amount is greater than the named threshold.
         return transactions.stream()
-                .filter(transaction -> transaction.getAmount().compareTo(HIGH_AMOUNT_THRESHOLD) > 0)
+                .filter(highAmountRule())
                 .collect(Collectors.toList());
     }
 
@@ -39,16 +72,8 @@ public class FraudDetector {
      * The trailing window ends at each candidate, so old transactions outside it do not count.
      */
     public List<Transaction> findRapidTransactions(List<Transaction> transactions) {
-        // Group first so each candidate is compared only with transactions from its sender.
-        Map<Long, List<Transaction>> transactionsBySender = transactions.stream()
-                .collect(Collectors.groupingBy(Transaction::getSenderAccountId));
-
-        // Keep candidates with more than MAX_TXNS_IN_WINDOW from that sender in their trailing window.
-        return transactionsBySender.entrySet().stream()
-                .flatMap(senderGroup -> senderGroup.getValue().stream()
-                        .filter(candidate -> countSenderTransactionsInWindow(
-                                senderGroup.getKey(), senderGroup.getValue(), candidate)
-                                > MAX_TXNS_IN_WINDOW))
+        return transactions.stream()
+                .filter(rapidRule(transactions))
                 .distinct()
                 .collect(Collectors.toList());
     }
@@ -58,20 +83,8 @@ public class FraudDetector {
      * Counting only FAILED rows avoids treating successful payments as failed attempts.
      */
     public List<Transaction> findRepeatedFailureTransactions(List<Transaction> transactions) {
-        // Group failed rows by sender and count them before choosing senders over the limit.
-        Set<Long> sendersWithRepeatedFailures = transactions.stream()
-                .filter(transaction -> transaction.getStatus() == TransactionStatus.FAILED)
-                .collect(Collectors.groupingBy(Transaction::getSenderAccountId, Collectors.counting()))
-                .entrySet().stream()
-                .filter(senderCount -> senderCount.getValue() >= MAX_FAILED_ATTEMPTS)
-                .map(Map.Entry::getKey)
-                .collect(Collectors.toSet());
-
-        // Return only failed rows for those senders so the flagged rows show the repeated attempts.
         return transactions.stream()
-                .filter(transaction -> transaction.getStatus() == TransactionStatus.FAILED)
-                .filter(transaction -> sendersWithRepeatedFailures.contains(
-                        transaction.getSenderAccountId()))
+                .filter(repeatedFailureRule(transactions))
                 .collect(Collectors.toList());
     }
 
@@ -89,16 +102,4 @@ public class FraudDetector {
         return suspicious;
     }
 
-    /** Counts only the candidate sender's transactions in the 60-second trailing window. */
-    private long countSenderTransactionsInWindow(long senderId, List<Transaction> senderTransactions,
-                                                  Transaction candidate) {
-        // Filter by time first, then group and count the remaining rows by sender.
-        Map<Long, Long> countsBySender = senderTransactions.stream()
-                .filter(transaction -> !transaction.getTimestamp().isBefore(
-                        candidate.getTimestamp().minusSeconds(WINDOW_SECONDS)))
-                .filter(transaction -> !transaction.getTimestamp().isAfter(candidate.getTimestamp()))
-                .collect(Collectors.groupingBy(
-                        Transaction::getSenderAccountId, Collectors.counting()));
-        return countsBySender.getOrDefault(senderId, 0L);
-    }
 }

@@ -18,6 +18,7 @@ public class Transaction {
     private BigDecimal amount;
     private LocalDateTime timestamp;
     private TransactionStatus status;
+    private Long refundOfTransactionId;
 
     /** Creates a pending transaction and records when it was created. */
     public Transaction(long id, long senderAccountId, long receiverAccountId, BigDecimal amount) {
@@ -87,5 +88,13 @@ public class Transaction {
     /** Updates the state after processing or fraud checks. */
     public void setStatus(TransactionStatus status) {
         this.status = status;
+    }
+
+    public Long getRefundOfTransactionId() {
+        return refundOfTransactionId;
+    }
+
+    public void setRefundOfTransactionId(Long refundOfTransactionId) {
+        this.refundOfTransactionId = refundOfTransactionId;
     }
 }

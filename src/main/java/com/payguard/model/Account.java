@@ -10,10 +10,11 @@ package com.payguard.model;
 import java.math.BigDecimal;
 
 /** Stores the account details that other PayGuard packages use. */
-public class Account {
+public class Account implements Comparable<Account> {
     private long id;
     private String holderName;
     private BigDecimal balance;
+    private boolean closed;
 
     /** Creates an account with an ID, owner name, and starting balance. */
     public Account(long id, String holderName, BigDecimal balance) {
@@ -50,5 +51,19 @@ public class Account {
     /** Updates the balance after a payment is processed. */
     public void setBalance(BigDecimal balance) {
         this.balance = balance;
+    }
+
+    public boolean isClosed() {
+        return closed;
+    }
+
+    public void setClosed(boolean closed) {
+        this.closed = closed;
+    }
+
+    /** Uses the persisted account ID as the natural order. */
+    @Override
+    public int compareTo(Account other) {
+        return Long.compare(id, other.id);
     }
 }

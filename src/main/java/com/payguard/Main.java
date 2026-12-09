@@ -21,15 +21,18 @@ import com.payguard.model.TransactionStatus;
 import com.payguard.queue.TransactionQueue;
 import com.payguard.thread.Consumer;
 import com.payguard.thread.Producer;
+import com.payguard.thread.QueueMonitor;
 import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Scanner;
+import java.util.function.Function;
 
 /** Provides the menu and coordinates account, transaction, and simulation work. */
 public class Main {
@@ -61,6 +64,13 @@ public class Main {
             System.out.println("5. View flagged transactions");
             System.out.println("6. Export transactions to CSV");
             System.out.println("7. Import accounts from CSV");
+            System.out.println("8. Update account holder name");
+            System.out.println("9. Close a zero-balance account");
+            System.out.println("10. Refund a payment");
+            System.out.println("11. View accounts by balance");
+            System.out.println("12. View transactions by amount");
+            System.out.println("13. View transactions by time");
+            System.out.println("14. View stream reports");
             System.out.println("0. Exit");
 
             int choice = readInt("Choose an option: ");
@@ -68,11 +78,19 @@ public class Main {
                 switch (choice) {
                     case 1 -> addAccount();
                     case 2 -> runSimulation();
-                    case 3 -> viewAccounts();
-                    case 4 -> viewTransactions(false);
-                    case 5 -> viewTransactions(true);
+                    case 3 -> viewAccounts(Comparator.naturalOrder());
+                    case 4 -> printAll(transactionDAO.findAll(), Main::formatTransaction);
+                    case 5 -> printAll(transactionDAO.findFlagged(), Main::formatTransaction);
                     case 6 -> exportTransactions();
                     case 7 -> importAccounts();
+                    case 8 -> renameAccount();
+                    case 9 -> closeAccount();
+                    case 10 -> refundPayment();
+                    case 11 -> viewAccounts(Comparator.comparing(Account::getBalance)
+                            .thenComparing(Comparator.naturalOrder()));
+                    case 12 -> viewSortedTransactions(Comparator.comparing(Transaction::getAmount));
+                    case 13 -> viewSortedTransactions(Comparator.comparing(Transaction::getTimestamp));
+                    case 14 -> viewReports();
                     case 0 -> running = false;
                     default -> System.out.println("Please choose one of the listed options.");
                 }
@@ -89,12 +107,7 @@ public class Main {
 
     /** Reads and validates account details before inserting a new account. */
     private void addAccount() throws SQLException {
-        System.out.print("Account holder name: ");
-        String holderName = scanner.nextLine().trim();
-        if (holderName.isEmpty()) {
-            throw new IllegalArgumentException("Account holder name cannot be empty.");
-        }
-
+        String holderName = readHolderName("Account holder name: ");
         BigDecimal balance = readAmount("Starting balance: ");
         if (balance.signum() < 0) {
             throw new IllegalArgumentException("Starting balance cannot be negative.");
@@ -103,14 +116,37 @@ public class Main {
         System.out.println("Account created with ID " + id + ".");
     }
 
+    private void renameAccount() throws SQLException {
+        long id = readId("Account ID: ");
+        String holderName = readHolderName("New account holder name: ");
+        if (!accountDAO.rename(id, holderName)) {
+            throw new IllegalArgumentException("Account not found.");
+        }
+        System.out.println("Account holder name updated.");
+    }
+
+    private void closeAccount() throws SQLException {
+        long id = readId("Account ID: ");
+        accountDAO.close(id);
+        System.out.println("Account " + id + " closed.");
+    }
+
+    private void refundPayment() throws SQLException {
+        long id = readId("Original transaction ID: ");
+        long refundId = transactionDAO.refund(id);
+        System.out.println("Refund recorded as transaction " + refundId + ".");
+    }
+
     /**
      * Generates transactions, applies fraud rules, then runs two producers and two consumers.
      * The consumers each receive a fixed share so they know when their simulation work ends.
      */
     private void runSimulation() throws SQLException {
-        List<Account> accounts = accountDAO.findAll();
+        List<Account> accounts = accountDAO.findAll().stream()
+                .filter(account -> !account.isClosed())
+                .toList();
         if (accounts.size() < 2) {
-            System.out.println("Add at least two accounts before running a simulation.");
+            System.out.println("At least two open accounts are required to run a simulation.");
             return;
         }
 
@@ -138,13 +174,13 @@ public class Main {
             }
         }
         Thread firstConsumer = new Thread(new Consumer(queue, this::processTransaction,
-                (transactionCount + 1) / 2), "consumer-1");
+                transactionCount / 2 + transactionCount % 2), "consumer-1");
         Thread secondConsumer = new Thread(new Consumer(queue, this::processTransaction,
                 transactionCount / 2), "consumer-2");
         Thread firstProducer = new Thread(new Producer(queue, firstProducerTransactions), "producer-1");
         Thread secondProducer = new Thread(new Producer(queue, secondProducerTransactions), "producer-2");
 
-        waitForWorkers(List.of(firstConsumer, secondConsumer, firstProducer, secondProducer));
+        waitForWorkers(List.of(firstConsumer, secondConsumer, firstProducer, secondProducer), queue);
         BigDecimal totalAfter = totalBalance(accounts);
         System.out.println("Total balance before simulation: " + totalBefore);
         System.out.println("Total balance after simulation:  " + totalAfter);
@@ -152,12 +188,30 @@ public class Main {
         System.out.println("Simulation finished.");
     }
 
-    /** Starts each worker and joins them so no simulation threads outlive the menu action. */
-    private void waitForWorkers(List<Thread> workers) {
-        for (Thread worker : workers) {
-            worker.start();
-        }
+    /** Traces worker states and stops the daemon before returning to the menu. */
+    private void waitForWorkers(List<Thread> workers, TransactionQueue queue) {
+        QueueMonitor observer = new QueueMonitor(queue, workers);
+        Thread monitor = new Thread(observer, "queue-monitor");
+        monitor.setDaemon(true);
+        observer.printSnapshot();
 
+        workers.forEach(Thread::start);
+        monitor.start();
+        boolean interrupted = false;
+        try {
+            interrupted = joinWorkers(workers);
+        } finally {
+            monitor.interrupt();
+            interrupted |= joinWorkers(List.of(monitor));
+            observer.printSnapshot();
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+                System.out.println("Simulation was interrupted; workers have stopped.");
+            }
+        }
+    }
+
+    private boolean joinWorkers(List<Thread> workers) {
         boolean interrupted = false;
         for (Thread worker : workers) {
             while (worker.isAlive()) {
@@ -171,10 +225,7 @@ public class Main {
                 }
             }
         }
-        if (interrupted) {
-            Thread.currentThread().interrupt();
-            System.out.println("Simulation was interrupted; workers have stopped.");
-        }
+        return interrupted;
     }
 
     /** Adds account balances to compare total funds before and after a simulation. */
@@ -284,23 +335,71 @@ public class Main {
         }
     }
 
-    /** Prints account details in a simple table-like console format. */
-    private void viewAccounts() throws SQLException {
-        for (Account account : accountDAO.findAll()) {
-            System.out.println(account.getId() + " | " + account.getHolderName()
-                    + " | balance: " + account.getBalance());
-        }
+    private void viewAccounts(Comparator<Account> order) throws SQLException {
+        List<Account> accounts = accountDAO.findAll();
+        accounts.sort(order);
+        printAll(accounts, account -> account.getId() + " | " + account.getHolderName()
+                + " | balance: " + account.getBalance() + (account.isClosed() ? " | CLOSED" : ""));
     }
 
-    /** Prints all transactions or only those with FLAGGED status. */
-    private void viewTransactions(boolean flaggedOnly) throws SQLException {
-        List<Transaction> transactions = flaggedOnly
-                ? transactionDAO.findFlagged() : transactionDAO.findAll();
-        for (Transaction transaction : transactions) {
-            System.out.println(transaction.getId() + " | " + transaction.getSenderAccountId()
-                    + " -> " + transaction.getReceiverAccountId() + " | " + transaction.getAmount()
-                    + " | " + transaction.getTimestamp() + " | " + transaction.getStatus());
+    private void viewSortedTransactions(Comparator<Transaction> order) throws SQLException {
+        List<Transaction> transactions = transactionDAO.findAll();
+        transactions.sort(order.thenComparingLong(Transaction::getId));
+        printAll(transactions, Main::formatTransaction);
+    }
+
+    private void viewReports() throws SQLException {
+        int pageNumber = readInt("Transaction page (starting at 1): ");
+        List<Transaction> transactions = transactionDAO.findAll();
+        List<Transaction> page = TransactionReports.page(transactions, pageNumber);
+
+        System.out.println("Top 5 senders by successful payment count:");
+        printAll(TransactionReports.topSenders(transactions),
+                summary -> summary.accountId() + " | payments: " + summary.paymentCount());
+        System.out.println("Distinct successful payment receivers: "
+                + TransactionReports.distinctReceivers(transactions));
+        System.out.println("Transaction page " + pageNumber + " (newest first)");
+        if (page.isEmpty()) {
+            System.out.println("No transactions on this page.");
         }
+        printAll(page, Main::formatTransaction);
+    }
+
+    private static String formatTransaction(Transaction transaction) {
+        String row = transaction.getId() + " | " + transaction.getSenderAccountId()
+                + " -> " + transaction.getReceiverAccountId() + " | " + transaction.getAmount()
+                + " | " + transaction.getTimestamp() + " | " + transaction.getStatus();
+        if (transaction.getRefundOfTransactionId() != null) {
+            return row + " | refund of #" + transaction.getRefundOfTransactionId();
+        }
+        return row;
+    }
+
+    /** Displays records using a formatter that can accept their type or a supertype. */
+    private static <T> void printAll(List<? extends T> records, Function<? super T, String> format) {
+        records.forEach(record -> System.out.println(format.apply(record)));
+    }
+
+    private String readHolderName(String prompt) {
+        System.out.print(prompt);
+        String holderName = scanner.nextLine().trim();
+        if (holderName.isEmpty()) {
+            throw new IllegalArgumentException("Account holder name cannot be empty.");
+        }
+        return holderName;
+    }
+
+    private long readId(String prompt) {
+        System.out.print(prompt);
+        try {
+            long id = Long.parseLong(scanner.nextLine().trim());
+            if (id > 0) {
+                return id;
+            }
+        } catch (NumberFormatException exception) {
+            // Invalid IDs use the same message and return to the menu.
+        }
+        throw new IllegalArgumentException("Enter a positive whole-number ID.");
     }
 
     /** Asks for an output path and exports all stored transactions. */
